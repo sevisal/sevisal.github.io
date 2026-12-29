@@ -7,13 +7,13 @@ link: https://orcid.org/0000-0002-5507-7537/work/154031211
 cite: auto-2024-optimizing-feature-selection-for-binary-classification-with-noisy-labels-a-genet.bib
 state: Published
 type: post
-weight: 25
+weight: 26
 showTableOfContents: true
 auto_generated: true
 source_id: 154031211
 source: orcid
 ---
 
-**Authors:** Vandad Imani, Carlos SEVILLA SALCEDO, Elaheh Moradi, Vittorio Fortino, Jussi Tohka
+**Authors:** Vandad Imani, Carlos Sevilla-Salcedo, Elaheh Moradi, Vittorio Fortino, Jussi Tohka
 
 **Venue:** International Conference on Advances in Computing Research 2024

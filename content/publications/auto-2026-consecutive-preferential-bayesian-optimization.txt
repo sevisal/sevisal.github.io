@@ -1,9 +1,1 @@
-Erarslan, Aras and
-             Sevilla Salcedo, Carlos and
-             Tanskanen, Ville and
-             Nisov, Anni and
-             Päiväkumpu, Eero and
-             Aisala, Heikki and
-             Honkapää, Kaisu and
-             Klami, Arto and
-             Mikkola, Petrus (2026). Consecutive Preferential Bayesian Optimization. Transactions on Machine Learning Research.
+Aras Erarslan, Carlos Sevilla Salcedo, Ville Tanskanen, Anni Nisov, Eero Päiväkumpu, Heikki Aisala, Kaisu Honkapää, Arto Klami, Petrus Mikkola (2026). Consecutive Preferential Bayesian Optimization. Transactions on Machine Learning Research.

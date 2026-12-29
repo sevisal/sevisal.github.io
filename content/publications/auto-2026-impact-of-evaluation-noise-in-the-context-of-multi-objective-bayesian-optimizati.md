@@ -14,6 +14,6 @@ source_id: 205861114
 source: orcid
 ---
 
-**Authors:** Daniel Fernández-Sánchez, Carlos Sevilla salcedo, Vanessa Gómez Verdejo, Daniel Hernández-Lobato
+**Authors:** Daniel Fernández-Sánchez, Carlos Sevilla-Salcedo, Vanessa Gómez-Verdejo, Daniel Hernández-Lobato
 
 **Venue:** Neurocomputing
