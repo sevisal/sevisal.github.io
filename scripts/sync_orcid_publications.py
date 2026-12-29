@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Sync Hugo publication pages from ORCID, arXiv, and Crossref metadata."""
+"""Sync Hugo publication pages from ORCID, arXiv, Crossref, OpenReview and TMLR metadata."""
 
 from __future__ import annotations
 
 import argparse
 import html
 import json
+import logging
 import re
 import textwrap
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
-from difflib import SequenceMatcher
-from pathlib import Path
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
+from difflib import SequenceMatcher
+from functools import lru_cache
+from pathlib import Path
 
 
 DEFAULT_ORCID_ID = "0000-0002-5507-7537"
@@ -87,6 +92,7 @@ class Work:
     url: str
     authors: list[str]
     source: str = "orcid"
+    related_dois: tuple[str, ...] = ()
 
     @property
     def date(self) -> str:
@@ -126,12 +132,20 @@ def fetch_json(url: str) -> dict:
 
 
 def fetch_crossref_json(url: str) -> dict:
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT},
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in {429, 502, 503, 504} or attempt == 2:
+                raise
+            delay = error.headers.get("Retry-After", "")
+            seconds = int(delay) if delay.isdigit() else 2 ** (attempt + 1)
+            logging.warning("Crossref HTTP %s, retrying in %ss", error.code, seconds)
+            if seconds > 60:
+                raise
+            time.sleep(seconds)
 
 
 def value(node: dict | None) -> str:
@@ -170,7 +184,18 @@ def contributors_from(work: dict) -> list[str]:
     for contributor in contributors:
         name = value(contributor.get("credit-name"))
         if name:
-            names.append(name)
+            names.extend(parse_author_list(name, from_orcid=True))
+    return names
+
+
+def parse_author_list(text: str, from_orcid: bool = False) -> list[str]:
+    # ORCID can expose a whole BibTeX author field as one credit name.
+    if not from_orcid and not re.search(r"\s+and\s+", text):
+        return [name.strip() for name in text.split(",") if name.strip()]
+    names = []
+    for part in re.split(r"\s+and\s+", text):
+        family, comma, given = part.strip().partition(",")
+        names.append(f"{given.strip()} {family}" if comma else family)
     return names
 
 
@@ -301,20 +326,14 @@ def title_similarity(left: str, right: str) -> float:
 
 
 def normalized_person_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
-
-
-def target_author_names(author_name: str) -> set[str]:
-    normalized = normalized_person_name(author_name)
-    names = {normalized}
-    if "-" in author_name:
-        names.add(normalized_person_name(author_name.replace("-", " ")))
-    return names
+    folded = unicodedata.normalize("NFKD", name.casefold())
+    plain = "".join(c for c in folded if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", " ", plain).strip()
 
 
 def has_target_author(authors: list[str], author_name: str) -> bool:
-    targets = target_author_names(author_name)
-    return any(normalized_person_name(author) in targets for author in authors)
+    target = normalized_person_name(author_name)
+    return any(normalized_person_name(author) == target for author in authors)
 
 
 def crossref_date(item: dict) -> tuple[str, str, str]:
@@ -369,15 +388,19 @@ def work_from_crossref(item: dict, source: Work) -> Work | None:
         url=item.get("URL", ""),
         authors=crossref_authors(item) or source.authors,
         source="crossref",
+        related_dois=tuple(
+            ref["id"].lower() for relation in ("has-preprint", "has-version")
+            for ref in (item.get("relation") or {}).get(relation, [])
+            if ref.get("id-type") == "doi" and ref.get("id")
+        ),
     )
 
 
-def find_published_version(work: Work) -> Work | None:
-    if not is_preprint(work):
-        return None
+@lru_cache(maxsize=256)
+def published_candidates(title: str) -> list[dict]:
     query = urllib.parse.urlencode(
         {
-            "query.title": work.title,
+            "query.title": title,
             "filter": "type:journal-article",
             "rows": "5",
             "select": "DOI,title,container-title,published-print,published-online,issued,type,URL,author",
@@ -385,19 +408,31 @@ def find_published_version(work: Work) -> Work | None:
     )
     try:
         payload = fetch_crossref_json(f"{CROSSREF_API}?{query}")
-    except (TimeoutError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+    except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
+        logging.warning("Crossref title lookup failed for %s: %s", title, error)
+        return []
+    return payload.get("message", {}).get("items", [])
+
+
+def find_published_version(work: Work) -> Work | None:
+    if not is_preprint(work):
         return None
     candidates = []
-    for item in payload.get("message", {}).get("items", []):
+    for item in published_candidates(work.title):
+        if not crossref_authors(item):
+            continue
         published = work_from_crossref(item, work)
         if not published:
             continue
+        if work.doi and work.doi.lower() in published.related_dois:
+            return published
         score = title_similarity(work.title, published.title)
-        if score >= 0.78:
-            candidates.append((score, published))
-    if not candidates:
+        if score >= 0.78 and work.authors and common_authors(work, published) >= min(2, len(work.authors)):
+            candidates.append(published)
+    if len(candidates) > 1:
+        logging.warning("Ambiguous Crossref title match for %s", work.link)
         return None
-    return max(candidates, key=lambda candidate: candidate[0])[1]
+    return candidates[0] if candidates else None
 
 
 def promote_preprint(work: Work) -> Work:
@@ -406,7 +441,10 @@ def promote_preprint(work: Work) -> Work:
         for field_name, field_value in override.items():
             setattr(work, field_name, field_value)
         return apply_metadata_overrides(work)
-    return apply_metadata_overrides(find_published_version(work) or work)
+    published = find_published_version(work)
+    if published:
+        return merge_records([work, apply_metadata_overrides(published)])
+    return apply_metadata_overrides(work)
 
 
 def apply_metadata_overrides(work: Work) -> Work:
@@ -463,7 +501,8 @@ def parse_arxiv_entry(entry: ET.Element, author_name: str) -> Work | None:
 
 
 def fetch_arxiv_works(author_name: str, max_results: int) -> list[Work]:
-    queries = ["au:Sevilla-Salcedo", "au:Sevilla_Salcedo"]
+    surname = author_name.split()[-1]
+    queries = sorted({f"au:{surname}", "au:" + surname.replace("-", "_")})
     works: dict[str, Work] = {}
     for search_query in queries:
         query = urllib.parse.urlencode(
@@ -478,37 +517,133 @@ def fetch_arxiv_works(author_name: str, max_results: int) -> list[Work]:
         try:
             with urllib.request.urlopen(f"{ARXIV_API}?{query}", timeout=30) as response:
                 root = ET.fromstring(response.read())
-        except (TimeoutError, urllib.error.URLError, ET.ParseError):
+        except (TimeoutError, urllib.error.URLError, ET.ParseError) as error:
+            logging.warning("arXiv query failed for %s: %s", search_query, error)
             continue
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         for entry in root.findall("atom:entry", ns):
             work = parse_arxiv_entry(entry, author_name)
             if work:
-                works[work.put_code] = promote_preprint(work)
-    return list(works.values())
+                works[work.put_code] = work
+    return [promote_preprint(work) for work in works.values()]
 
 
-def fetch_crossref_author_works(author_name: str, rows: int, from_year: int) -> list[Work]:
-    query = urllib.parse.urlencode(
-        {
-            "query.author": author_name,
-            "filter": f"type:journal-article,from-pub-date:{from_year}-01-01",
-            "rows": str(rows),
-            "select": "DOI,title,container-title,published-print,published-online,issued,type,URL,author",
-        }
-    )
+def crossref_pages(filters: str, rows: int, author: str = ""):
+    # Bound broad name searches. Crossref ranks many unrelated surname hits.
+    for page in range(3 if author else 100):
+        params = {"filter": filters, "rows": rows, "offset": page * rows,
+                  "select": "DOI,title,container-title,published-print,published-online,issued,type,URL,author,relation"}
+        if author:
+            params["query.author"] = author
+        try:
+            query = urllib.parse.urlencode(params)
+            message = fetch_crossref_json(f"{CROSSREF_API}?{query}")["message"]
+        except (OSError, ValueError, KeyError) as error:
+            logging.warning("Crossref search failed (%s, page %s): %s", filters, page + 1, error)
+            return
+        items = message.get("items", [])
+        yield from items
+        if len(items) < rows or (page + 1) * rows >= message.get("total-results", float("inf")):
+            return
+
+
+def fetch_crossref_author_works(author_name: str, rows: int, from_year: int, orcid_id: str = DEFAULT_ORCID_ID) -> list[Work]:
+    if rows <= 0:
+        return []
+    found = {}
+    source = Work("", "", "", "", "", "", "", "", "", [], source="crossref")
+
+    def collect(filters: str, query: str = "") -> None:
+        for item in crossref_pages("type:journal-article," + filters, rows, query):
+            if query and not has_target_author(crossref_authors(item), author_name):
+                continue
+            work = work_from_crossref(item, source)
+            if work and work.year:
+                work.put_code = f"crossref:{work.doi.lower()}"
+                found[work.put_code] = apply_metadata_overrides(work)
+
+    collect(f"orcid:{orcid_id},from-pub-date:{from_year}-01-01")
+    today = date.today()
+    surname = author_name.split()[-1]
+    for year in range(today.year, from_year - 1, -1):
+        # Monthly windows for recent publications, annual backfill for older records.
+        if year >= today.year - 1:
+            for month in range(today.month if year == today.year else 12, 0, -1):
+                start = date(year, month, 1)
+                following = date(year + month // 12, month % 12 + 1, 1)
+                end = date.fromordinal(following.toordinal() - 1)
+                collect(f"from-pub-date:{start},until-pub-date:{end}", surname)
+        else:
+            collect(f"from-pub-date:{year}-01-01,until-pub-date:{year}-12-31", author_name)
+    return list(found.values())
+
+
+def fetch_tmlr_works(author_name: str) -> list[Work]:
+    """The journal publishes accepted papers with their OpenReview forum IDs."""
     try:
-        payload = fetch_crossref_json(f"{CROSSREF_API}?{query}")
-    except (TimeoutError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+        with urllib.request.urlopen("https://jmlr.org/tmlr/papers/", timeout=25) as response:
+            index = response.read().decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        logging.warning("TMLR index unavailable: %s", error)
         return []
     works = []
-    source = Work("", "", "", "", "", "", "", "", "", [], source="crossref")
-    for item in payload.get("message", {}).get("items", []):
-        work = work_from_crossref(item, source)
-        if work and has_target_author(work.authors, author_name):
-            work.put_code = f"crossref:{work.doi.lower()}"
-            work = apply_metadata_overrides(work)
-            works.append(work)
+    entries = re.findall(r"<li\b[^>]*>(.*?)</li>", index, re.S)
+    for entry in entries:
+        author_line = re.search(r"<i>(.*?)</i>,\s+(\w+ \d{4})", entry, re.S)
+        if not author_line:
+            continue
+        authors = parse_author_list(html.unescape(author_line[1]))
+        if not has_target_author(authors, author_name):
+            continue
+        title = re.search(r"<h4>.*?<b>(.*?)</b>", entry, re.S)
+        forum = re.search(r"https://openreview\.net/forum\?id=([\w-]+)", entry)
+        if not title or not forum:
+            continue
+        try:
+            published = datetime.strptime(author_line[2], "%B %Y")
+        except ValueError:
+            logging.warning("Unrecognized TMLR date: %s", author_line[2])
+            continue
+        works.append(Work("openreview:" + forum[1], html.unescape(title[1]), str(published.year),
+                          str(published.month), "01", "journal-article",
+                          "Transactions on Machine Learning Research", "", forum[0], authors, "tmlr"))
+    if not entries:
+        logging.warning("TMLR index has no recognizable entries")
+    return works
+
+
+def fetch_openreview_works(author_name: str, profile: str) -> list[Work]:
+    # Require a publication date, venue, profile ID and matching author name.
+    works = []
+    offset = 0
+    while True:
+        params = {"content.authorids": profile, "limit": 100, "offset": offset}
+        url = "https://api2.openreview.net/notes?" + urllib.parse.urlencode(params)
+        try:
+            with urllib.request.urlopen(url, timeout=20) as response:
+                notes = json.load(response)["notes"]
+        except (OSError, ValueError, KeyError) as error:
+            logging.warning("OpenReview profile search failed: %s", error)
+            break
+        for note in notes:
+            content = {key: field.get("value") if isinstance(field, dict) else field
+                       for key, field in note.get("content", {}).items()}
+            authors = content.get("authors") or []
+            venue = content.get("venue") or ""
+            if (not content.get("title") or not venue or not note.get("pdate") or not note.get("forum")
+                    or profile not in (content.get("authorids") or [])
+                    or not has_target_author(authors, author_name)
+                    or re.search(r"reject|withdraw|submitted|under review|desk reject", venue, re.I)):
+                continue
+            published = datetime.fromtimestamp(note["pdate"] / 1000, timezone.utc)
+            forum = note["forum"]
+            works.append(Work("openreview:" + forum, content["title"], str(published.year),
+                              str(published.month), str(published.day), "conference-paper", venue,
+                              content.get("doi") or "", f"https://openreview.net/forum?id={forum}",
+                              authors, "openreview"))
+        if len(notes) < 100:
+            break
+        offset += len(notes)
     return works
 
 
@@ -645,9 +780,9 @@ def existing_generated_works(publications_dir: Path) -> list[Work]:
             doi = doi_match.group(1)
 
         authors: list[str] = []
-        authors_match = re.search(r"^\*\*Authors:\*\*\s*(.+)$", text, re.MULTILINE)
+        authors_match = re.search(r"^\*\*Authors:\*\*[ \t]*(.+?(?:\n[ \t]+.+)*)$", text, re.MULTILINE)
         if authors_match:
-            authors = [author.strip() for author in authors_match.group(1).split(",") if author.strip()]
+            authors = parse_author_list(authors_match.group(1))
 
         work_type = "journal-article" if state == "Published" else "preprint"
         works.append(
@@ -674,8 +809,12 @@ def remove_previous_generated(publications_dir: Path) -> None:
             path.unlink()
 
 
+def generated_stem(work: Work) -> str:
+    return FILENAME_OVERRIDES.get(work.put_code, f"auto-{work.year or 'undated'}-{slugify(work.title)}")
+
+
 def write_work(publications_dir: Path, work: Work, weight: int, orcid_id: str) -> None:
-    filename_base = FILENAME_OVERRIDES.get(work.put_code, f"auto-{work.year or 'undated'}-{slugify(work.title)}")
+    filename_base = generated_stem(work)
     state = publication_state(work)
     if state == "Published" and work.journal:
         description = f"Published in {work.journal}"
@@ -718,7 +857,74 @@ def write_work(publications_dir: Path, work: Work, weight: int, orcid_id: str) -
     (publications_dir / f"{filename_base}.txt").write_text(text_citation_for(work), encoding="utf-8")
 
 
-def sync(orcid_id: str, publications_dir: Path, author_name: str, arxiv_max_results: int, crossref_rows: int, crossref_from_year: int) -> int:
+def author_keys(work: Work) -> list[str]:
+    return [normalized_person_name(name) for name in work.authors]
+
+
+def common_authors(left: Work, right: Work) -> int:
+    return len(set(author_keys(left)) & set(author_keys(right)))
+
+
+def merge_records(records: list[Work]) -> Work:
+    # A cached copy participates on equal terms so a missing source cannot
+    # downgrade the page. Prefer refreshed metadata for the same source ID.
+    priority = {"orcid": 5, "tmlr": 4, "crossref": 3, "openreview": 2, "arxiv": 1}
+    best = max(records, key=lambda w: (publication_rank(w), priority.get(w.source, 0), w.put_code))
+    spellings = {}
+    for work in records:
+        for name in work.authors:
+            key = normalized_person_name(name)
+            accents = sum(unicodedata.combining(c) != 0 for c in unicodedata.normalize("NFD", name))
+            quality = (accents, "-" in name, not name.isupper(), name)
+            if key not in spellings or quality > spellings[key]:
+                spellings[key] = quality
+    authors = best.authors or max((w.authors for w in records), key=lambda names: (len(names), names))
+    return replace(best, authors=[spellings[normalized_person_name(name)][-1] for name in authors])
+
+
+def matches_preprint(draft: Work, paper: Work) -> bool:
+    if draft.doi and draft.doi.lower() in paper.related_dois:
+        return True
+    if not draft.year.isdigit() or not paper.year.isdigit():
+        return False
+    if not 0 <= int(paper.year) - int(draft.year) <= 4:
+        return False
+    shared = significant_title_tokens(draft.title) & significant_title_tokens(paper.title)
+    same_team = len(draft.authors) >= 3 and author_keys(draft) == author_keys(paper)
+    if same_team and len(shared) >= 4 and sum(not token.isdigit() for token in shared) >= 2:
+        return True
+    if common_authors(draft, paper) >= 2 and len(shared) >= 3:
+        logging.warning("Check possible preprint match: %s and %s", draft.link, paper.link)
+    return False
+
+
+def consolidate(works: list[Work]) -> list[Work]:
+    by_id = {}
+    for work in works:
+        key = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", work.doi.strip().lower()) or work.link
+        by_id.setdefault(key, []).append(work)
+    by_title = {}
+    for records in by_id.values():
+        work = merge_records(records)
+        by_title.setdefault(title_key(work.title), []).append(work)
+    merged = [merge_records(group) for group in by_title.values()]
+    papers = [w for w in merged if publication_state(w) == "Published"]
+    drafts = [w for w in merged if is_preprint(w)]
+    for draft in drafts:
+        matches = [paper for paper in papers if matches_preprint(draft, paper)]
+        if len(matches) == 1:
+            paper = matches[0]
+            paper.authors = merge_records([paper, draft]).authors
+            merged.remove(draft)
+        elif matches:
+            logging.warning("Multiple published matches for %s, keeping separate", draft.link)
+    return merged
+
+
+def sync(orcid_id: str, publications_dir: Path, author_name: str, arxiv_max_results: int,
+         crossref_rows: int, crossref_from_year: int, openreview_profile: str = "") -> int:
+
+    published_candidates.cache_clear()
     payload = fetch_json(f"{ORCID_API}/{orcid_id}/works")
     grouped_put_codes = [work_summary_to_put_codes(group) for group in payload.get("group", [])]
     put_codes = [code for group in grouped_put_codes for code in group]
@@ -732,14 +938,17 @@ def sync(orcid_id: str, publications_dir: Path, author_name: str, arxiv_max_resu
         candidates = [works_by_put_code[code] for code in group if code in works_by_put_code]
         if candidates:
             promoted = [promote_preprint(candidate) for candidate in candidates]
-            works.append(max(promoted, key=publication_rank))
+            works.append(merge_records(promoted))
     works.extend(fetch_arxiv_works(author_name, arxiv_max_results))
-    works.extend(fetch_crossref_author_works(author_name, crossref_rows, crossref_from_year))
+    works.extend(fetch_crossref_author_works(author_name, crossref_rows, crossref_from_year, orcid_id))
+    works.extend(fetch_tmlr_works(author_name))
+    if openreview_profile:
+        works.extend(fetch_openreview_works(author_name, openreview_profile))
     works.extend(existing_generated_works(publications_dir))
 
     manual_pages = manual_publications(publications_dir)
-    unique: dict[str, Work] = {}
-    for work in works:
+    unique = []
+    for work in consolidate(works):
         key = title_key(work.title)
         manual_page = manual_pages.get(key)
         if manual_page:
@@ -748,11 +957,13 @@ def sync(orcid_id: str, publications_dir: Path, author_name: str, arxiv_max_resu
             continue
         if any(likely_preprint_of_manual_publication(work, manual_page) for manual_page in manual_pages.values()):
             continue
-        previous = unique.get(key)
-        if previous is None or publication_rank(work) > publication_rank(previous):
-            unique[key] = work
+        unique.append(work)
 
-    ordered = sorted(unique.values(), key=lambda item: item.date, reverse=True)
+    ordered = sorted(unique, key=lambda item: (item.date, title_key(item.title)), reverse=True)
+
+    filenames = [generated_stem(work) for work in ordered]
+    if len(set(filenames)) != len(filenames):
+        raise ValueError("Multiple publications share a filename. Check the titles before syncing.")
     remove_previous_generated(publications_dir)
     for index, work in enumerate(ordered):
         write_work(publications_dir, work, weight=10 + index, orcid_id=orcid_id)
@@ -761,7 +972,7 @@ def sync(orcid_id: str, publications_dir: Path, author_name: str, arxiv_max_resu
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Create Hugo publication pages from ORCID, arXiv, and Crossref metadata.",
+        description="Create Hugo publication pages from ORCID, arXiv, Crossref, OpenReview and TMLR metadata.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent(
             """\
@@ -769,7 +980,9 @@ def main() -> None:
             ORCID is prioritized as the source of truth for your curated work
             list. arXiv is queried by exact author match to catch preprints not
             yet listed in ORCID. Crossref is queried to discover or promote
-            matching journal articles. Existing hand-written publication pages
+            matching journal articles. TMLR lists accepted papers by author.
+            Set --openreview-profile to query other OpenReview venues.
+            Existing hand-written publication pages
             are left untouched unless they are not yet marked Published and a
             matching published article is found.
             """
@@ -781,6 +994,7 @@ def main() -> None:
     parser.add_argument("--arxiv-max-results", type=int, default=100)
     parser.add_argument("--crossref-rows", type=int, default=100)
     parser.add_argument("--crossref-from-year", type=int, default=2019)
+    parser.add_argument("--openreview-profile", default="", help="OpenReview profile ID (~Name1)")
     args = parser.parse_args()
 
     count = sync(
@@ -790,8 +1004,9 @@ def main() -> None:
         args.arxiv_max_results,
         args.crossref_rows,
         args.crossref_from_year,
+        args.openreview_profile,
     )
-    print(f"Synced {count} publications from ORCID, arXiv, and Crossref.")
+    print(f"Synced {count} publications from ORCID, arXiv, Crossref, OpenReview and TMLR.")
 
 
 if __name__ == "__main__":
